@@ -36,4 +36,4 @@ _None right now._
   `ssh_connect` retries on a fresh connection with `none`, then
   keyboard-interactive with empty answers if the server offers it. The error
   now lists the methods tried and the methods the server offered.
-  Branch `fix/ssh-empty-password`.
+  PR #6.
