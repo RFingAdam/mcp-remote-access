@@ -42,7 +42,7 @@ def test_ssh_connect_keeps_explicit_empty_password():
 
     from mcp_remote_access import server
 
-    source = inspect.getsource(server.handle_ssh_connect)
+    source = inspect.getsource(server.open_ssh_client)
     tree = ast.parse(source)
 
     found_guard = False
@@ -51,7 +51,7 @@ def test_ssh_connect_keeps_explicit_empty_password():
             found_guard = True
 
     assert not found_guard, (
-        "handle_ssh_connect still guards password with a bare `if password:` "
+        "open_ssh_client still guards password with a bare `if password:` "
         "check, which drops an explicitly empty password."
     )
 
