@@ -62,12 +62,21 @@ Connect to a remote host via SSH.
 | -------------- | ------ | ------- | ---------------------------------------------------- |
 | `host`         | string | n/a | Hostname or IP                                       |
 | `username`     | string | n/a | Login user                                           |
-| `password`     | string | `null`  | Password (in-memory only). Pass `""` explicitly for empty-password auth: omitting the field entirely is treated differently from passing an empty string. |
+| `password`     | string | `null`  | Password (in-memory only). For an account with an empty password, pass `""` or omit it (see below). |
 | `key_path`     | string | `null`  | Path to private key                                  |
 | `port`         | int    | `22`    | SSH port                                             |
 
 **Returns** `connection_id`: always `"{username}@{host}:{port}"`, not
 separately settable.
+
+**Auth order.** `ssh_connect` first uses paramiko's default auth: `key_path`,
+then ssh-agent and `~/.ssh` keys, then `password` if one was given. If that
+fails during authentication and `password` is empty or omitted, it opens a
+fresh connection and logs in the way OpenSSH does for an empty-password
+account: the `none` method first, then keyboard-interactive with an empty
+answer to each prompt if the server offers it. If both fail, the error lists
+the methods tried and the methods the server offered. A non-empty password
+that fails is reported as before, with no retry.
 
 ## `ssh_execute`
 

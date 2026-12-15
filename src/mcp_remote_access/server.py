@@ -79,7 +79,11 @@ async def handle_list_tools(ctx: ServerRequestContext, params: ListToolsRequest)
                         },
                         "password": {
                             "type": "string",
-                            "description": "SSH password (optional if using key)",
+                            "description": (
+                                "SSH password (optional if using key). For an account with an empty "
+                                "password, pass \"\" or omit it: if key/agent auth fails, ssh_connect "
+                                "retries with the 'none' method and empty keyboard-interactive, like OpenSSH."
+                            ),
                         },
                         "key_path": {
                             "type": "string",
@@ -770,6 +774,114 @@ def create_server() -> Server:
 # SSH Handlers
 
 
+def _empty_answers(title: str, instructions: str, prompts: list) -> list[str]:
+    """keyboard-interactive handler that answers every prompt with an empty string."""
+    return [""] * len(prompts)
+
+
+class EmptyPasswordAuth(paramiko.AuthStrategy):
+    """Log in to an account whose password is empty, the way OpenSSH's client does.
+
+    OpenSSH opens every login with the "none" auth method, and a server that
+    allows empty passwords (OpenSSH ``PermitEmptyPasswords``, Dropbear's
+    blank-password option) lets the user in on that first request. paramiko's
+    default auth never sends "none". This strategy sends it and, if the server
+    then offers keyboard-interactive, answers each prompt with an empty string.
+    ``tried`` and ``offered`` record what happened, for error messages.
+    """
+
+    def __init__(self, username: str):
+        super().__init__(ssh_config=paramiko.SSHConfig())
+        self.username = username
+        self.tried: list[str] = []
+        self.offered: list[str] | None = None
+
+    def authenticate(self, transport: paramiko.Transport) -> None:
+        self.tried.append("none")
+        try:
+            remaining = transport.auth_none(self.username)
+        except paramiko.BadAuthenticationType as e:
+            remaining = e.allowed_types
+        if transport.is_authenticated():
+            return
+        self.offered = list(remaining)
+        if "keyboard-interactive" not in self.offered:
+            raise paramiko.AuthenticationException("server refused 'none' and does not offer keyboard-interactive")
+
+        self.tried.append("keyboard-interactive (empty answers)")
+        transport.auth_interactive(self.username, _empty_answers)
+        if not transport.is_authenticated():
+            raise paramiko.AuthenticationException("server wants more auth after empty keyboard-interactive")
+
+
+def _new_ssh_client() -> paramiko.SSHClient:
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    return client
+
+
+def open_ssh_client(
+    host: str, port: int, username: str, password: str | None, key_path: str | None
+) -> paramiko.SSHClient:
+    """Open an authenticated SSH client. Blocking; run it off the event loop.
+
+    Tries paramiko's default auth first: key_path, ssh-agent and ~/.ssh keys,
+    then the password if one was given. If that fails at the auth stage and
+    the password is empty or omitted, retries on a fresh connection with
+    EmptyPasswordAuth. The retry needs its own connection because a server
+    that hit its auth-attempt limit on the keys has already hung up, which
+    paramiko reports as "No existing session".
+    """
+    base_kwargs = {
+        "hostname": host,
+        "port": port,
+        "username": username,
+        "timeout": 15,
+        "banner_timeout": 30,
+        "auth_timeout": 30,
+    }
+    auth_kwargs: dict[str, Any] = {"allow_agent": True, "look_for_keys": True}
+    if password is not None:
+        auth_kwargs["password"] = password
+    if key_path:
+        auth_kwargs["key_filename"] = os.path.expanduser(key_path)
+
+    client = _new_ssh_client()
+    try:
+        client.connect(**base_kwargs, **auth_kwargs)
+    except paramiko.SSHException as e:
+        transport = client.get_transport()
+        reached_auth = transport is not None and transport.initial_kex_done
+        client.close()
+        if password or not reached_auth:
+            raise
+        default_error = e
+    else:
+        configure_ssh_keepalive(client)
+        return client
+
+    strategy = EmptyPasswordAuth(username)
+    client = _new_ssh_client()
+    try:
+        client.connect(**base_kwargs, auth_strategy=strategy)
+    except (paramiko.SSHException, OSError) as e:
+        client.close()
+        key_sources = (["key_path"] if key_path else []) + ["ssh-agent", "~/.ssh keys"]
+        tried = [f"publickey ({', '.join(key_sources)})"]
+        if password is not None:
+            tried.append("password (empty)")
+        tried += strategy.tried
+        offered = ", ".join(strategy.offered) if strategy.offered else "unknown"
+        raise paramiko.AuthenticationException(
+            f"SSH login to {username}@{host}:{port} failed. "
+            f"Tried: {', '.join(tried)}. Server offered: {offered}. "
+            f"Default auth -> {type(default_error).__name__}: {default_error}; "
+            f"empty-password retry -> {type(e).__name__}: {e}"
+        ) from e
+    configure_ssh_keepalive(client)
+    return client
+
+
 async def handle_ssh_connect(args: dict[str, Any]) -> list[TextContent]:
     """Connect to an SSH host."""
     host = args["host"]
@@ -794,34 +906,7 @@ async def handle_ssh_connect(args: dict[str, Any]) -> list[TextContent]:
                 pass
             del ssh_connections[conn_id]
 
-    # Create SSH client
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-
-    # Connect
-    connect_kwargs = {
-        "hostname": host,
-        "port": port,
-        "username": username,
-        "timeout": 15,
-        "allow_agent": True,
-        "look_for_keys": True,
-        "banner_timeout": 30,
-        "auth_timeout": 30,
-    }
-
-    if password is not None:
-        connect_kwargs["password"] = password
-    if key_path:
-        connect_kwargs["key_filename"] = os.path.expanduser(key_path)
-
-    # Run in thread pool with timeout
-    def do_connect():
-        client.connect(**connect_kwargs)
-        configure_ssh_keepalive(client)
-        return client
-
-    await run_with_timeout(do_connect, timeout=45.0)
+    client = await run_with_timeout(open_ssh_client, 45.0, host, port, username, password, key_path)
 
     ssh_connections[conn_id] = client
 

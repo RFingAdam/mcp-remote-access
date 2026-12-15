@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `ssh_connect` could not log in to an account with an empty password
+  (common on embedded Linux DUTs) and failed with
+  `SSHException: No existing session`, while plain OpenSSH logged in with
+  no prompt. OpenSSH opens with the `none` auth method, which such servers
+  accept; paramiko's default auth never sends it. It tries agent and
+  `~/.ssh` keys first, the server hangs up once its auth-attempt limit is
+  hit, and the next attempt finds the session gone. When the password is
+  empty or omitted and default auth fails, `ssh_connect` now retries on a
+  fresh connection with `none`, then keyboard-interactive with empty
+  answers if offered, and its error names the methods tried and the
+  methods the server offered.
 - `ssh_connect` dropped an explicitly empty `password` (treated the same
   as "no password supplied"), so hosts configured for
   `PermitEmptyPasswords yes` could never authenticate through this tool.
